@@ -507,13 +507,17 @@ static partial class FanaticBar
             using (var p = DiabloTabular(two.Trim(), 2)) using (var m = new Matrix(s, 0, 0, s, x, cy - cap / 2)) using (var b = new SolidBrush(col)) { p.Transform(m); g.FillPath(b, p); }
             return w;
         }
-        // Day of the month: 1..9 without the leading zero, but in the same two-cell room (its width comes from the font's digit
-        // cell), the single digit centred in that room; 10..31 as two tabular cells. Returns the room width.
+        // Day of the month: 1..9 without the leading zero. Every day sits in the same two-cell room (its width comes from the
+        // font's digit cell) so the weekday and clock never move, and the digits' INK is centred in it: a narrow "1" in a
+        // tabular cell would otherwise leave a hole on one side ("NOV  15SUN"). Returns the room width.
         static float DayDigits(Graphics g, int day, float x, float cy, float cap, Color col)
         {
-            if (day >= 10) return Digits(g, day.ToString(), x, cy, cap, col);
-            float s = cap / TextFont.CAP, room = DiabloTabularWidth(2) * s, one = DiabloTabularWidth(1) * s;
-            using (var p = DiabloTabular(day.ToString(), 1)) using (var m = new Matrix(s, 0, 0, s, x + (room - one) / 2, cy - cap / 2)) using (var b = new SolidBrush(col)) { p.Transform(m); g.FillPath(b, p); }
+            float s = cap / TextFont.CAP, room = DiabloTabularWidth(2) * s;
+            using (var p = DiabloTabular(day.ToString(), day >= 10 ? 2 : 1))
+            {
+                var ink = p.GetBounds();
+                using (var m = new Matrix(s, 0, 0, s, x + (room - ink.Width * s) / 2 - ink.X * s, cy - cap / 2)) using (var b = new SolidBrush(col)) { p.Transform(m); g.FillPath(b, p); }
+            }
             return room;
         }
         // Panel text in a slot of fixed width (the widest of `all`), centred in it: the month / weekday never move the neighbours.
@@ -643,7 +647,7 @@ static partial class FanaticBar
                 using (var p = RoundRectF(x + u, cy - bh / 2 + u, bw - 2 * u, bh - 2 * u, 3 * u)) using (var pen = new Pen(Muted, 2 * u)) g.DrawPath(pen, p);
                 string code = layout >= 0 ? LangCodes[layout] : ""; Color col = layout >= 0 ? LangColours[layout] : Muted;
                 using (var p = DiabloText(code, out tw)) using (var m = new Matrix(s, 0, 0, s, x + (bw - tw * s) / 2, cy - cap / 2)) using (var b = new SolidBrush(col)) { p.Transform(m); g.FillPath(b, p); }
-                x += bw; Zone(x0, x, (right, box) => LangClick(right, box, lastFg)); x += Gap(6 * u, scale);
+                x += bw; Zone(x0, x, (right, box) => LangClick(right, box, lastFg)); x += Gap(9 * u, scale);
             }
 
             // 5) date "ЖОВ 25 НД" (Render-Date): month in the season colour, day white (larger), weekday in the rainbow colour

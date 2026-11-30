@@ -25,10 +25,6 @@ foreach ($t in 'fanatic-bar', 'sky-stars', 'keyboard-switch', 'screen-off', 'fan
 # taskbar: give Windows' own clock / volume / power back, unfold the tray
 $pol = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer'
 foreach ($v in 'HideClock', 'HideSCAVolume', 'HideSCAPower', 'HideSCAMeetNow') { Remove-ItemProperty $pol -Name $v -ErrorAction SilentlyContinue }
-if ((Get-ItemProperty 'HKCU:\Software\fanatic' -ErrorAction SilentlyContinue).AutoSmallIconsAt) {   # small icons switched on by the bar (crowded taskbar)
-  Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' TaskbarSmallIcons 0 -Type DWord
-  Remove-ItemProperty 'HKCU:\Software\fanatic' -Name AutoSmallIconsAt -ErrorAction SilentlyContinue; Note 'taskbar icons back to large'
-}
 $tp = Join-Path $Root 'tray-prefs\tray-prefs.exe'; if (Test-Path $tp) { & $tp autotray off; Note 'tray: all icons shown again' }
 Remove-Item 'HKCU:\Software\Classes\DesktopBackground\Shell\SkyStars' -Recurse -ErrorAction SilentlyContinue; Note 'desktop menu entry removed'
 Remove-ItemProperty 'HKCU:\Software\Microsoft\CTF\LangBar' -Name ShowStatus -ErrorAction SilentlyContinue

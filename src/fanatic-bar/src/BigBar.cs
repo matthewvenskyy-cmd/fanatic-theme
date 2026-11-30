@@ -138,10 +138,13 @@ static partial class FanaticBar
         var tray = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null);
         if (tray != IntPtr.Zero && GetWindowRect(tray, out tr)) height = tr.Bottom - tr.Top;
         big.Size = new Size(1800, height);
-        int initial = ReadSpacerCount();
-        SetSpacerCount(initial > 0 ? initial : big.SpacerCount(48));
+        InitializeGeometry();
+        int initial = ReadSpacerCount(BarGeometryKey);
+        PurgeGhostSpacers("startup", true);
+        SetSpacerCount(initial > 0 ? initial : big.SpacerCount(geometry.ButtonWidth));
         // Create a hidden handle; Place shows it only when the reserved room can hold the content.
         var handle = big.Handle;
+        StartCrowdWatch();
     }
     // Hide / show Explorer's own clock (policy value; Explorer applies it on the policy-change broadcast).
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, string l, uint f, uint t, out IntPtr r);
@@ -165,6 +168,13 @@ static partial class FanaticBar
     }
 
     static Icon blankIcon;
+    static void RecreateSpacers(int count)
+    {
+        foreach (var s in spacers) { s.Ni.Visible = false; s.Ni.Dispose(); }
+        spacers.Clear();
+        if (blankIcon != null) { blankIcon.Dispose(); blankIcon = null; }
+        SetSpacerCount(count);
+    }
     static void AddSpacer()
     {
         if (blankIcon == null) using (var b = new Bitmap(IconSize(), IconSize())) blankIcon = ToIcon(b);
@@ -175,10 +185,12 @@ static partial class FanaticBar
     static void SetSpacerCount(int n)
     {
         n = Math.Max(1, Math.Min(MaxSpacers, n));
+        if (n != spacers.Count) { InvalidateTrayPreferences(); if (big != null) big.HideForLayout(); }
         bool added = spacers.Count < n;
         while (spacers.Count < n) AddSpacer();
         if (added) RequestTrayPromotion();
         while (spacers.Count > n && spacers.Count > 1) { var s = spacers[spacers.Count - 1]; s.Ni.Visible = false; s.Ni.Dispose(); spacers.RemoveAt(spacers.Count - 1); }
+        System.Threading.Volatile.Write(ref expectedSpacers, spacers.Count);
         ui.Post(_ => ArrangeTray(), null);
     }
     // Use the laid-out spacers even if others are still in overflow. Never use IconRect's pointer fallback: it once made
@@ -216,22 +228,37 @@ static partial class FanaticBar
     }
     static DateTime missingSpacersSince;
     static string BarStatePath { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "fanatic", "bar-state.json"); } }
-    static int ReadSpacerCount(string path = null)
+    static bool GeometryKeyValid(string key)
+    {
+        if (key == null) return false;
+        string[] parts = key.Split('x'); int dpi, width;
+        return parts.Length == 2 && int.TryParse(parts[0], out dpi) && dpi > 0 && int.TryParse(parts[1], out width) && width > 0;
+    }
+    static int ReadSpacerCount(string key, string path = null)
     {
         try
         {
             var state = new JavaScriptSerializer().Deserialize<Dictionary<string, int>>(File.ReadAllText(path ?? BarStatePath));
-            int n; return state.TryGetValue("spacers", out n) && n >= 1 && n <= MaxSpacers ? n : 0;
+            int n; return GeometryKeyValid(key) && state.TryGetValue(key, out n) && n >= 1 && n <= MaxSpacers ? n : 0;
         }
         catch { return 0; }
     }
-    static bool SaveSpacerCount(int n, string path = null)
+    static bool SaveSpacerCount(int n, string key, int dropLevel = 0, string path = null)
     {
+        if (dropLevel != 0 || !GeometryKeyValid(key) || n < 1 || n > MaxSpacers) return false;
         try
         {
             path = path ?? BarStatePath; string tmp = path + ".tmp";
             Directory.CreateDirectory(Path.GetDirectoryName(path));
-            File.WriteAllText(tmp, "{\"spacers\":" + n + "}");
+            var state = new Dictionary<string, int>();
+            try
+            {
+                var old = new JavaScriptSerializer().Deserialize<Dictionary<string, int>>(File.ReadAllText(path));
+                foreach (var p in old) if (GeometryKeyValid(p.Key) && p.Value >= 1 && p.Value <= MaxSpacers) state[p.Key] = p.Value;
+            }
+            catch { }
+            state[key] = n;
+            File.WriteAllText(tmp, new JavaScriptSerializer().Serialize(state));
             if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
             return true;
         }
@@ -279,7 +306,23 @@ static partial class FanaticBar
             return true;
         }, IntPtr.Zero);
         var band = TaskButtonRect();
-        return BarWidthBudget(room, tr.Right, right, nr.Left, band.IsEmpty ? nr.Left : band.Right);
+        int neededRight = TaskBandNeededRight(tray, band);
+        int oldFloor = taskBandFloorRight;
+        int budget = SafeBarWidthBudget(room, tr.Right, right, nr.Left, neededRight, band.Right, ref taskBandFloorRight);
+        if (oldFloor != taskBandFloorRight) Log("task-band minimum observed: right=" + taskBandFloorRight + "; safe bar budget=" + budget);
+        return budget;
+    }
+    static int taskBandFloorRight;
+    static int SafeBarWidthBudget(int room, int taskbarRight, int tailRight, int notifyLeft, int neededRight, int bandRight, ref int floorRight)
+    {
+        // If Explorer refuses to release its minimum band allocation, learn that floor once.
+        // Never repeatedly grow into the native tail on hypothetical task-button headroom.
+        if (tailRight > taskbarRight)
+        {
+            floorRight = Math.Max(floorRight, bandRight);
+            return Math.Max(0, room + taskbarRight - tailRight);
+        }
+        return BarWidthBudget(room, taskbarRight, tailRight, notifyLeft, Math.Max(neededRight, floorRight));
     }
     static int BarWidthBudget(int room, int taskbarRight, int tailRight, int notifyLeft, int taskBandRight)
     { return Math.Max(0, room + taskbarRight - tailRight + Math.Max(0, notifyLeft - taskBandRight)); }
@@ -356,6 +399,10 @@ static partial class FanaticBar
         int dropLevel, savedCount, stableCount;
         DateTime stableSince, restoreSince;
         int lastBudget = -1;
+        int restoreTarget = -1;
+        Rectangle settlingRoom;
+        DateTime layoutReadyAfter;
+        bool requireCompleteLayout;
         Rectangle taskButtons;
         // the zone under the pointer (-1: none); the Wi-Fi / ping zone shows the network tooltip, refreshed every second
         int hot = -1;
@@ -407,6 +454,19 @@ static partial class FanaticBar
         protected override void OnMouseLeave(EventArgs e) { hot = -1; UpdateTip(); Invalidate(); base.OnMouseLeave(e); }
 
         public void LayoutSignal() { Tick(); Invalidate(); }
+        public void HideForLayout()
+        {
+            Hide(); hot = -1; if (tipWin != null) tipWin.Hide(); zones.Clear();
+            settlingRoom = Rectangle.Empty; layoutReadyAfter = DateTime.UtcNow.AddMilliseconds(500);
+            requireCompleteLayout = true;
+        }
+        public void ResetGeometry(int height)
+        {
+            HideForLayout(); Height = height;
+            dropLevel = savedCount = stableCount = 0; restoreTarget = -1; lastBudget = -1;
+            restoreSince = stableSince = DateTime.MinValue; taskButtons = Rectangle.Empty;
+            Measure();
+        }
         void Tick()
         {
             // keep the layout, the second (colon blink) and the place current; the other readings invalidate through BigChanged()
@@ -425,6 +485,8 @@ static partial class FanaticBar
         void Place()
         {
             if (preview) return;
+            CheckIconSize();
+            if (geometryPending) return;
             IntPtr tray = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null); if (tray == IntPtr.Zero) return;
             if (GetParent(Handle) != tray)
             {
@@ -435,6 +497,12 @@ static partial class FanaticBar
             int height = tr.Bottom - tr.Top;
             if (Height != height) Height = height;
             bool complete = missingSpacersSince == DateTime.MinValue && sr.Width == spacers.Count * bw;
+            if (requireCompleteLayout)
+            {
+                if (!complete || sr != settlingRoom) { settlingRoom = sr; layoutReadyAfter = DateTime.UtcNow.AddMilliseconds(500); return; }
+                if (DateTime.UtcNow < layoutReadyAfter) return;
+                requireCompleteLayout = false;
+            }
             int want = SpacerCount(bw);
             if (complete)
             {
@@ -447,7 +515,7 @@ static partial class FanaticBar
             }
             Measure();
             // A partial set can be used once it holds the minimum content. Never flash a single-button frame.
-            if (sr.Width < minimumWidth) return;
+            if (sr.Width < minimumWidth) { Hide(); return; }
             var r = new RECT { Left = sr.Left, Top = tr.Top, Right = sr.Right, Bottom = tr.Bottom };
             MapWindowPoints(IntPtr.Zero, tray, ref r, 2);
             int x = r.Left, y = r.Top, w = r.Right - r.Left, h = r.Bottom - r.Top;
@@ -460,13 +528,15 @@ static partial class FanaticBar
             if (complete)
             {
                 if (stableCount != spacers.Count) { stableCount = spacers.Count; stableSince = DateTime.UtcNow; }
-                if (savedCount != stableCount && (DateTime.UtcNow - stableSince).TotalSeconds >= 4)
-                { if (SaveSpacerCount(stableCount)) savedCount = stableCount; }
+                if (dropLevel == 0 && savedCount != stableCount && (DateTime.UtcNow - stableSince).TotalSeconds >= 4)
+                { if (SaveSpacerCount(stableCount, BarGeometryKey, dropLevel)) savedCount = stableCount; }
             }
         }
 
-        // Shrink immediately, restore only after eight seconds with a spare button of headroom.
-        // All candidates use identical measurement and drawing code, including the two-pixel gap limit.
+        // Shrink immediately; restore every zone that fits after eight seconds with its missing width available.
+        // Measurement and rendering share the per-gap floors.
+        // Even with every optional zone dropped the content does not fit the room the app buttons leave (the bar stays hidden).
+        public bool Starved; public DateTime StarvedAt;
         public int ApplyBudget(int budget, int bw, DateTime now)
         {
             int original = dropLevel, current = SpacerCount(bw);
@@ -475,17 +545,24 @@ static partial class FanaticBar
             {
                 while (dropLevel < 3 && current > limit) { dropLevel++; current = SpacerCount(bw); }
                 restoreSince = DateTime.MinValue;
+                restoreTarget = -1;
             }
             else if (dropLevel > 0)
             {
-                int old = dropLevel; dropLevel--;
-                int larger = SpacerCount(bw); dropLevel = old;
-                if ((larger + 1) * bw <= budget)
+                int old = dropLevel, target = old, larger = current;
+                for (int candidate = old - 1; candidate >= 0; candidate--)
                 {
-                    if (restoreSince == DateTime.MinValue || (lastBudget >= 0 && budget < lastBudget - bw / 2)) restoreSince = now;
-                    if ((now - restoreSince).TotalSeconds >= 8) { dropLevel--; current = larger; restoreSince = DateTime.MinValue; }
+                    dropLevel = candidate; int count = SpacerCount(bw);
+                    if (count * bw <= budget) { target = candidate; larger = count; }
                 }
-                else restoreSince = DateTime.MinValue;
+                dropLevel = old;
+                if (target < old)
+                {
+                    if (restoreSince == DateTime.MinValue || restoreTarget != target || lastBudget < larger * bw) restoreSince = now;
+                    restoreTarget = target;
+                    if ((now - restoreSince).TotalSeconds >= 8) { dropLevel = target; current = larger; restoreSince = DateTime.MinValue; restoreTarget = -1; }
+                }
+                else { restoreSince = DateTime.MinValue; restoreTarget = -1; }
             }
             lastBudget = budget;
             if (original != dropLevel)
@@ -494,7 +571,9 @@ static partial class FanaticBar
                 if (!preview) Log("bar budget: " + budget + " px, " + current + " spacers; dropped " +
                     (dropLevel == 0 ? "none" : dropLevel == 1 ? "weather picture" : dropLevel == 2 ? "weather picture, GPU" : "weather picture, GPU, RAM"));
             }
-            Measure(); return current;
+            // If even the essential content cannot fit, reserve only the safe budget and keep it hidden.
+            Starved = current > limit; StarvedAt = now;
+            Measure(); return Math.Min(current, limit);
         }
 
         // ---- drawing ----
@@ -529,10 +608,12 @@ static partial class FanaticBar
         }
         void Zone(float x0, float x1, Action<bool, Rectangle> click) { zones.Add(new KeyValuePair<Rectangle, Action<bool, Rectangle>>(Rectangle.FromLTRB((int)Math.Round(x0), 0, (int)Math.Round(x1), Height), click)); }
 
-        float Gap(float wanted, float scale)
+        float Gap(float wanted, float scale, bool protect = false)
         {
-            wanted = Math.Max(2, wanted); naturalGaps += wanted; minimumGaps += 2;
-            return 2 + (wanted - 2) * scale;
+            wanted = Math.Max(2, wanted);
+            float floor = protect ? wanted : Math.Max(2, 0.6f * wanted);
+            naturalGaps += wanted; minimumGaps += floor;
+            return floor + (wanted - floor) * scale;
         }
         public void Measure()
         {
@@ -555,6 +636,7 @@ static partial class FanaticBar
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.Clear(Color.Black);
+            if (!preview && (geometryPending || requireCompleteLayout)) return;
             Measure();
             float scale = naturalGaps > minimumGaps ? Math.Min(1, Math.Max(0, (Width - (needWidth - naturalGaps + minimumGaps)) / (naturalGaps - minimumGaps))) : 1;
             Render(e.Graphics, scale);
@@ -571,19 +653,19 @@ static partial class FanaticBar
             float x = 0;
             var now = DateTime.Now;
 
-            // Three pictures share compact 4-unit gaps, then the usual 6-unit gap to weather.
+            // Protected system-picture gaps never shrink; the ordinary gap to weather has a 60% floor.
             float sys = 36 * u;
             using (var icon = DrawSys((int)Math.Round(sys), false, bigCpuPct)) g.DrawImage(icon, x, cy - sys / 2);
             Zone(x, x + sys, TaskMgrClick); x += sys;
             if (dropLevel < 3)
             {
-                x += Gap(4 * u, scale);
+                x += Gap(6 * u, scale, true);
                 using (var icon = DrawSys((int)Math.Round(sys), true, bigRamPct)) g.DrawImage(icon, x, cy - sys / 2);
                 Zone(x, x + sys, TaskMgrClick); x += sys;
             }
             if (dropLevel < 2)
             {
-                x += Gap(4 * u, scale);
+                x += Gap(6 * u, scale, true);
                 using (var icon = DrawGpu((int)Math.Round(sys), GpuLevel(bigGpuPct))) g.DrawImage(icon, x, cy - sys / 2);
                 Zone(x, x + sys, TaskMgrClick); x += sys;
             }
@@ -647,7 +729,7 @@ static partial class FanaticBar
                 using (var p = RoundRectF(x + u, cy - bh / 2 + u, bw - 2 * u, bh - 2 * u, 3 * u)) using (var pen = new Pen(Muted, 2 * u)) g.DrawPath(pen, p);
                 string code = layout >= 0 ? LangCodes[layout] : ""; Color col = layout >= 0 ? LangColours[layout] : Muted;
                 using (var p = DiabloText(code, out tw)) using (var m = new Matrix(s, 0, 0, s, x + (bw - tw * s) / 2, cy - cap / 2)) using (var b = new SolidBrush(col)) { p.Transform(m); g.FillPath(b, p); }
-                x += bw; Zone(x0, x, (right, box) => LangClick(right, box, lastFg)); x += Gap(9 * u, scale);
+                x += bw; Zone(x0, x, (right, box) => LangClick(right, box, lastFg)); x += Gap(11 * u, scale, true);
             }
 
             // 5) date "ЖОВ 25 НД" (Render-Date): month in the season colour, day white (larger), weekday in the rainbow colour
@@ -659,7 +741,7 @@ static partial class FanaticBar
                 x += DiabloLine(g, UaMonthAbbr[now.Month - 1].ToUpper(), x, wcy, wcap, SeasonColour(now.Month)) + Gap(3 * u, scale);
                 x += DayDigits(g, now.Day, x, cy, dcap, Foreground) + Gap(3 * u, scale);
                 x += DiabloLine(g, UaWeek[wi], x, wcy, wcap, WeekdayColour[wi]);
-                Zone(x0, x, CalClick); x += Gap(6 * u, scale);
+                Zone(x0, x, CalClick); x += Gap(11 * u, scale, true);
             }
 
             // 6) clock (clockface.py): DSEG7 12-hour "h:MM" (blank leading cell), ghost "88:88" at 20 %, lit in light, the colon blinking with the seconds
@@ -679,7 +761,12 @@ static partial class FanaticBar
         }
 
         // A child window passes an unhandled WM_CONTEXTMENU to its parent: the taskbar would open its own menu over ours.
-        protected override void WndProc(ref Message m) { if (m.Msg == 0x007B /*WM_CONTEXTMENU*/) return; base.WndProc(ref m); }
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x007B /*WM_CONTEXTMENU*/) return;
+            if (!preview && IsGeometryMessage(m.Msg)) QueueGeometryCheck();
+            base.WndProc(ref m);
+        }
         protected override void OnMouseUp(MouseEventArgs e)
         {
             foreach (var z in zones)

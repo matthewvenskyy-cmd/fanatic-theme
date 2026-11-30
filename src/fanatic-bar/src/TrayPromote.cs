@@ -1,14 +1,12 @@
-// Tray icons of the fanatic programs always stay on the taskbar (owner 26.10).
-// Explorer keeps a preference per icon, but a NEW process of the same exe gets NEW entries with the default preference
-// (0 = overflow ^ while EnableAutoTray=1): after a restart / logon the bar's spacer icons landed in ^, the big indicators
-// had no room and vanished. One-time "tray-prefs set 2" at install cannot cover that, so the bar itself re-promotes, through
-// Explorer's ITrayNotify (the classic tray of ExplorerPatcher), every icon of an exe under the install root (the bar, the
-// keyboard switch, fan-tray) that is not "always show" yet. Runs on its own STA thread (the COM callbacks are pumped there),
-// never on the UI thread; un-elevated like the bar, which is what Explorer's tray object accepts.
+// ExplorerPatcher's undocumented tray preference interface. All work stays on one STA;
+// callback strings are copied immediately, and only real, still-live icon identities are promoted.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Threading;
 
 static partial class FanaticBar
@@ -16,7 +14,7 @@ static partial class FanaticBar
     [StructLayout(LayoutKind.Sequential)]
     struct NOTIFYITEM
     {
-        public IntPtr exePtr, tipPtr;   // owned by Explorer: read, never freed
+        public IntPtr exePtr, tipPtr; // borrowed, never marshal as owned strings
         public IntPtr icon, hwnd;
         public uint pref, id;
         public Guid guid;
@@ -33,100 +31,206 @@ static partial class FanaticBar
     }
     [ComImport, Guid("25DEAD04-1EAC-4911-9E3A-AD0A4AB560FD")] class TrayNotifyObj { }
 
+    sealed class TrayItem
+    {
+        public string Exe, Tip;
+        public IntPtr Hwnd;
+        public uint Id, Preference, Pid;
+        public Guid Guid;
+    }
     sealed class TrayCollector : INotificationCB
     {
-        public readonly List<NOTIFYITEM> Items = new List<NOTIFYITEM>();
-        public readonly List<string> Exe = new List<string>(), Tip = new List<string>();
+        readonly List<TrayItem> items = new List<TrayItem>();
+        public volatile Exception Fault;
+        public TrayItem[] Snapshot() { lock (items) return items.ToArray(); }
+        [HandleProcessCorruptedStateExceptions, SecurityCritical]
         public void Notify(uint ev, ref NOTIFYITEM item)
-        { Items.Add(item); Exe.Add(Marshal.PtrToStringUni(item.exePtr)); Tip.Add(Marshal.PtrToStringUni(item.tipPtr)); }
+        {
+            if (Fault != null) return;
+            try
+            {
+                uint pid; GetWindowThreadProcessId(item.hwnd, out pid);
+                var copy = new TrayItem { Exe = Marshal.PtrToStringUni(item.exePtr), Tip = Marshal.PtrToStringUni(item.tipPtr),
+                    Hwnd = item.hwnd, Id = item.id, Preference = item.pref, Guid = item.guid, Pid = pid };
+                // Freeze snapshots before iterating: callbacks can reenter COM. Do not retain callback pointers/HICONs.
+                lock (items)
+                {
+                    int old = items.FindIndex(x => x.Hwnd == copy.Hwnd && x.Id == copy.Id && x.Guid == copy.Guid);
+                    if (old >= 0) items[old] = copy; else items.Add(copy);
+                }
+            }
+            catch (Exception ex) { Fault = ex; }
+        }
     }
 
-    static int trayPromoteBusy;
-    static int trayPromotionRequested = 1;
-    static volatile bool trayRetry = true;
-    static bool spacerPreferencesReady;
+    static int trayPromoteBusy, trayPromotionRequested = 1, trayEpoch, expectedSpacers;
+    static uint promotionOwnerPid;
+    static int promotionPasses;
+    static int lastPromotionWrites;
+    static volatile bool trayRetry = true, spacerPreferencesReady;
     static IntPtr preferenceTray;
+    static uint preferencePid;
     static int lastTrayError;
     static DateTime nextTrayMaintenance;
+    static long promotionNotBefore;
+    // Keep corrupted RCWs alive so their finalizers cannot release the poisoned COM object.
+    static readonly List<object> abandonedTrayObjects = new List<object>();
     static void RequestTrayPromotion() { Interlocked.Exchange(ref trayPromotionRequested, 1); }
+    static void InvalidateTrayPreferences()
+    {
+        Interlocked.Increment(ref trayEpoch); spacerPreferencesReady = false; trayRetry = true; RequestTrayPromotion();
+    }
     static void TrayMaintenance()
     {
+        if (DateTime.UtcNow.Ticks < Interlocked.Read(ref promotionNotBefore)) return;
         bool requested = Interlocked.Exchange(ref trayPromotionRequested, 0) != 0;
         if (!requested && !trayRetry && DateTime.UtcNow < nextTrayMaintenance) return;
         nextTrayMaintenance = DateTime.UtcNow.AddSeconds(15);
         PromoteOwnTrayIcons(() => ui.Post(__ => ArrangeTray(), null));
     }
-    // Call from anywhere; does the work on a short-lived STA thread; onChanged runs (on that thread) when something moved.
     static void PromoteOwnTrayIcons(Action onChanged)
     {
-        if (Interlocked.Exchange(ref trayPromoteBusy, 1) == 1) return;
-        var t = new Thread(() =>
+        if (DateTime.UtcNow.Ticks < Interlocked.Read(ref promotionNotBefore) || Interlocked.CompareExchange(ref trayPromoteBusy, 1, 0) != 0) return;
+        var t = new Thread(TrayPromotionProcess) { IsBackground = true, Name = "tray-promote-supervisor" };
+        t.SetApartmentState(ApartmentState.STA); t.Start(onChanged);
+    }
+    static void TrayPromotionProcess(object state)
+    {
+        int epoch = Volatile.Read(ref trayEpoch);
+        try
         {
-            try
+            string exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "fanatic-bar.exe");
+            string args = "--tray-promote " + Process.GetCurrentProcess().Id + " " + Volatile.Read(ref expectedSpacers) + " " + (bigMode ? "1" : "0") + " " + lastTrayError;
+            using (var child = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardOutput = true }))
             {
-                string root = Path.GetDirectoryName(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')) + "\\";
-                var tn = (ITrayNotify)new TrayNotifyObj();
-                try
+                if (!child.WaitForExit(10000))
                 {
-                    IntPtr shell = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null);
-                    if (shell != preferenceTray) { preferenceTray = shell; spacerPreferencesReady = false; }
-                    var c = new TrayCollector(); uint h; tn.RegisterCallback(c, out h);
+                    child.Kill(); child.WaitForExit();
+                    PromotionFailed(new TimeoutException("tray helper timed out"), true); return;
+                }
+                if (child.ExitCode == 2 || child.ExitCode < 0)
+                {
+                    PromotionFailed(new ExternalException("tray helper exited 0x" + child.ExitCode.ToString("x"), child.ExitCode), true); return;
+                }
+                string[] report = child.StandardOutput.ReadToEnd().Trim().Split(','); int reportedError, writes;
+                if (report.Length != 2 || !int.TryParse(report[0], out reportedError) || !int.TryParse(report[1], out writes))
+                { PromotionFailed(new InvalidOperationException("tray helper returned no report"), true); return; }
+                lastTrayError = reportedError;
+                trayRetry = child.ExitCode != 0 || epoch != Volatile.Read(ref trayEpoch);
+                if (!trayRetry)
+                {
+                    lastTrayError = 0;
+                    if (++promotionPasses == 1 || promotionPasses % 20 == 0) Log("tray promotion: " + promotionPasses + " isolated passes completed; last writes=" + writes);
+                    var onChanged = state as Action; if (onChanged != null) onChanged();
+                }
+            }
+        }
+        catch (Exception ex) { PromotionFailed(ex, false); }
+        finally { Interlocked.Exchange(ref trayPromoteBusy, 0); }
+    }
+    static bool PromotionSessionValid(IntPtr shell, uint pid, int epoch)
+    {
+        uint currentPid;
+        return epoch == Volatile.Read(ref trayEpoch) && shell != IntPtr.Zero && IsWindow(shell)
+            && shell == FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null)
+            && GetWindowThreadProcessId(shell, out currentPid) != 0 && currentPid == pid;
+    }
+    static void PromotionFailed(Exception ex, bool corrupted)
+    {
+        trayRetry = true; spacerPreferencesReady = false;
+        int error = ex.HResult;
+        if (corrupted) Interlocked.Exchange(ref promotionNotBefore, DateTime.UtcNow.AddSeconds(60).Ticks);
+        if (error != lastTrayError) Log("tray promote: " + ex.GetType().Name + " 0x" + error.ToString("x") +
+            (corrupted ? "; object abandoned; retry after 60 s" : "; retrying every 2 s"));
+        lastTrayError = error;
+    }
+
+    // Attribute the actual thread entry point, including its cleanup handlers, rather than a surrounding lambda.
+    [HandleProcessCorruptedStateExceptions, SecurityCritical]
+    static void PromoteOwnTrayIconsWorker(object state)
+    {
+        ITrayNotify tn = null; var c = new TrayCollector(); uint handle = 0;
+        bool registered = false, corrupted = false;
+        try
+        {
+            string root = Path.GetDirectoryName(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')) + "\\";
+            IntPtr shell = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null); uint pid;
+            GetWindowThreadProcessId(shell, out pid); int epoch = Volatile.Read(ref trayEpoch);
+            if (shell != preferenceTray || pid != preferencePid) { preferenceTray = shell; preferencePid = pid; spacerPreferencesReady = false; }
+            if (!PromotionSessionValid(shell, pid, epoch)) throw new InvalidOperationException("tray changed");
+            RECT originalRect; GetWindowRect(shell, out originalRect); uint originalDpi = GetDpiForWindow(shell);
+            tn = (ITrayNotify)new TrayNotifyObj();
+            tn.RegisterCallback(c, out handle); registered = true;
+            int seen = -1;
+            for (int wait = 0; wait < 12; wait++)
+            {
+                int count = c.Snapshot().Length; if (seen == count) break; seen = count;
+                Thread.CurrentThread.Join(250); // pumps STA COM callbacks
+            }
+            var snapshot = c.Snapshot(); int n = 0, spacerCount = 0;
+            foreach (var item in snapshot)
+            {
+                if (c.Fault != null) throw c.Fault;
+                if (!PromotionSessionValid(shell, pid, epoch)) throw new InvalidOperationException("tray changed");
+                RECT currentRect;
+                if (!GetWindowRect(shell, out currentRect) || currentRect.Left != originalRect.Left || currentRect.Right != originalRect.Right
+                    || currentRect.Top != originalRect.Top || currentRect.Bottom != originalRect.Bottom || GetDpiForWindow(shell) != originalDpi)
+                    throw new InvalidOperationException("tray geometry changed");
+                string exe = item.Exe;
+                bool systemMic = bigMode && exe != null && string.Equals(Path.GetFileName(exe), "explorer.exe", StringComparison.OrdinalIgnoreCase)
+                    && item.Guid == new Guid("7820ae82-23e3-4229-82c1-e41cb67d5b9c");
+                if (exe == null || (!systemMic && !exe.StartsWith(root, StringComparison.OrdinalIgnoreCase))) continue;
+                uint iconPid;
+                if (!IsWindow(item.Hwnd) || GetWindowThreadProcessId(item.Hwnd, out iconPid) == 0 || iconPid != item.Pid) continue;
+                bool ownSpacer = string.Equals(exe, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "fanatic-bar.exe"), StringComparison.OrdinalIgnoreCase)
+                    && iconPid == promotionOwnerPid && item.Id >= 7201 && item.Id <= 7230;
+                uint preference = systemMic ? 0u : 2u;
+                if (item.Preference != preference)
+                {
+                    // Use a fresh identity and owned strings; do not replay HICONs or fabricate unpublished spacer IDs.
+                    IntPtr exePtr = Marshal.StringToCoTaskMemUni(exe), tipPtr = IntPtr.Zero;
                     try
                     {
-                        int seen = -1;
-                        for (int wait = 0; seen != c.Items.Count && wait < 12; wait++) { seen = c.Items.Count; Thread.CurrentThread.Join(250); }
+                        tipPtr = Marshal.StringToCoTaskMemUni(item.Tip ?? "");
+                        var x = new NOTIFYITEM { exePtr = exePtr, tipPtr = tipPtr, hwnd = item.Hwnd, id = item.Id, guid = item.Guid, pref = preference };
+                        tn.SetPreference(ref x); n++;
                     }
-                    finally { tn.UnregisterCallback(h); }
-                    // Same template-based SetPreference as tray-prefs setids, including ids not added yet.
-                    // Run after every COM recovery, not just when the current icons were promoted.
-                    if (bigMode && !spacerPreferencesReady)
-                    {
-                        string ownExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "fanatic-bar.exe");
-                        int template = c.Exe.FindIndex(exe => string.Equals(exe, ownExe, StringComparison.OrdinalIgnoreCase));
-                        if (template >= 0)
-                        {
-                            for (uint id = 7201; id <= 7230; id++)
-                            {
-                                var x = c.Items[template]; x.id = id; x.guid = Guid.Empty; x.pref = 2;
-                                x.exePtr = Marshal.StringToCoTaskMemUni(c.Exe[template]); x.tipPtr = Marshal.StringToCoTaskMemUni("");
-                                try { tn.SetPreference(ref x); }
-                                finally { Marshal.FreeCoTaskMem(x.exePtr); Marshal.FreeCoTaskMem(x.tipPtr); }
-                            }
-                            spacerPreferencesReady = true;
-                            Log("tray: spacer preferences 7201..7230 ready");
-                        }
-                    }
-                    int n = 0;
-                    for (int j = 0; j < c.Items.Count; j++)
-                    {
-                        string exe = c.Exe[j];
-                        bool systemMic = bigMode && exe != null && string.Equals(Path.GetFileName(exe), "explorer.exe", StringComparison.OrdinalIgnoreCase)
-                            && c.Items[j].guid == new Guid("7820ae82-23e3-4229-82c1-e41cb67d5b9c");
-                        uint preference = systemMic ? 0u : 2u;
-                        if (c.Items[j].pref == preference || exe == null || (!systemMic && !exe.StartsWith(root, StringComparison.OrdinalIgnoreCase))) continue;
-                        var x = c.Items[j]; x.pref = preference;
-                        x.exePtr = Marshal.StringToCoTaskMemUni(exe); x.tipPtr = Marshal.StringToCoTaskMemUni(c.Tip[j] ?? "");
-                        try { tn.SetPreference(ref x); n++; }
-                        catch (ArgumentException) { }   // the icon went away since the listing
-                        finally { Marshal.FreeCoTaskMem(x.exePtr); Marshal.FreeCoTaskMem(x.tipPtr); }
-                    }
-                    bool recovered = lastTrayError != 0;
-                    lastTrayError = 0; trayRetry = bigMode && !spacerPreferencesReady;
-                    if (n > 0) Log("tray: updated " + n + " own/microphone preference(s)");
-                    if ((n > 0 || recovered || !trayRetry) && onChanged != null) onChanged();
+                    catch (ArgumentException) { continue; } // removed since enumeration
+                    finally { Marshal.FreeCoTaskMem(exePtr); if (tipPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(tipPtr); }
                 }
-                finally { Marshal.ReleaseComObject(tn); }
+                if (ownSpacer) spacerCount++;
             }
-            catch (Exception ex)
+            if (c.Fault != null) throw c.Fault;
+            if (!PromotionSessionValid(shell, pid, epoch)) throw new InvalidOperationException("tray changed");
+            spacerPreferencesReady = !bigMode || spacerCount == Volatile.Read(ref expectedSpacers);
+            bool recovered = lastTrayError != 0;
+            lastTrayError = 0; trayRetry = !spacerPreferencesReady;
+            lastPromotionWrites = n;
+            if (n > 0) Log("tray: updated " + n + " own/microphone preference(s)");
+            var onChanged = state as Action;
+            if ((n > 0 || recovered || !trayRetry) && onChanged != null) onChanged();
+        }
+        catch (AccessViolationException ex) { corrupted = true; PromotionFailed(ex, true); }
+        catch (SEHException ex) { corrupted = true; PromotionFailed(ex, true); }
+        catch (Exception ex) { PromotionFailed(ex, false); }
+        finally
+        {
+            // No further method on a poisoned object, including unregister/release. A fault in cleanup skips release too.
+            if (!corrupted && tn != null)
             {
-                trayRetry = true; spacerPreferencesReady = false;
-                int error = Marshal.GetHRForException(ex);
-                if (error != lastTrayError) Log("tray promote: 0x" + error.ToString("x") + "; retrying every 2 s");
-                lastTrayError = error;
+                try
+                {
+                    if (registered) tn.UnregisterCallback(handle);
+                    if (c.Fault != null) throw c.Fault;
+                    Marshal.ReleaseComObject(tn);
+                }
+                catch (AccessViolationException ex) { corrupted = true; PromotionFailed(ex, true); }
+                catch (SEHException ex) { corrupted = true; PromotionFailed(ex, true); }
+                catch (Exception ex) { corrupted = true; PromotionFailed(ex, false); }
             }
-            finally { Interlocked.Exchange(ref trayPromoteBusy, 0); }
-        }) { IsBackground = true, Name = "tray-promote" };
-        t.SetApartmentState(ApartmentState.STA);
-        t.Start();
+            if (corrupted) lock (abandonedTrayObjects) { if (tn != null) abandonedTrayObjects.Add(tn); abandonedTrayObjects.Add(c); }
+            GC.KeepAlive(c);
+            Interlocked.Exchange(ref trayPromoteBusy, 0);
+        }
     }
 }

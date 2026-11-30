@@ -27,6 +27,7 @@ static partial class FanaticBar
     [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
     [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);
     [DllImport("kernel32.dll")] static extern bool AttachConsole(uint pid);
+    [DllImport("kernel32.dll")] static extern uint SetErrorMode(uint mode);
     static void DiagnosticConsole()
     {
         IntPtr output = GetStdHandle(-11);
@@ -72,6 +73,7 @@ static partial class FanaticBar
     static int shownIconSize;
     static void CheckIconSize()
     {
+        if (bigMode) { CheckGeometry(); return; }
         int s = IconSize();
         if (shownIconSize == 0) { shownIconSize = s; return; }
         if (s == shownIconSize) return;
@@ -907,6 +909,7 @@ static partial class FanaticBar
         public DisplayWatch() { CreateHandle(new CreateParams()); RegisterPowerSettingNotification(Handle, ref ConsoleDisplayState, 0 /*DEVICE_NOTIFY_WINDOW_HANDLE*/); }
         protected override void WndProc(ref Message m)
         {
+            if (IsGeometryMessage(m.Msg)) QueueGeometryCheck();
             if (m.Msg == 0x0218 /*WM_POWERBROADCAST*/ && (int)m.WParam == 0x8013 /*PBT_POWERSETTINGCHANGE*/ && m.LParam != IntPtr.Zero)
             {
                 // POWERBROADCAST_SETTING { GUID PowerSetting; DWORD DataLength; UCHAR Data[] }
@@ -1084,9 +1087,39 @@ static partial class FanaticBar
     static IntPtr TrayToolbar()
     {
         IntPtr tray = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null);
+        if (tray == IntPtr.Zero) return IntPtr.Zero;
         IntPtr notify = FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+        if (notify == IntPtr.Zero) return IntPtr.Zero;
         IntPtr pager = FindWindowEx(notify, IntPtr.Zero, "SysPager", null);
-        return FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null);
+        return pager == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null);
+    }
+    static int AccountedTrayButtons(List<string> keys)
+    {
+        int count = 0;
+        foreach (string key in keys)
+        {
+            long owner;
+            if (!string.IsNullOrEmpty(key) && long.TryParse(key.Split(':')[0], out owner) && IsWindow((IntPtr)owner)) count++;
+        }
+        return count;
+    }
+    static void PurgeGhostSpacers(string reason, bool force)
+    {
+        IntPtr toolbar = TrayToolbar(); RECT client;
+        if (toolbar == IntPtr.Zero || !GetClientRect(toolbar, out client)) return;
+        int before = (int)Msg(toolbar, TB_BUTTONCOUNT, IntPtr.Zero, IntPtr.Zero);
+        if (!force && before <= AccountedTrayButtons(TrayButtons(toolbar))) return;
+        // Let Explorer check the owner HWND of every icon, exactly as mouse hover does.
+        // Client coordinates only: no cursor movement, clicks, COM or synthetic keyboard input.
+        int width = client.Right - client.Left, y = (client.Bottom - client.Top) / 2;
+        for (int x = 0; x < width; x += 8)
+        {
+            IntPtr result;
+            if (SendMessageTimeout(toolbar, 0x200 /*WM_MOUSEMOVE*/, IntPtr.Zero, (IntPtr)((y << 16) | (x & 0xffff)),
+                2 /*ABORTIFHUNG*/, 100, out result) == IntPtr.Zero) break;
+        }
+        int after = (int)Msg(toolbar, TB_BUTTONCOUNT, IntPtr.Zero, IntPtr.Zero);
+        Log("tray ghost purge (" + reason + "): " + before + " -> " + after + " buttons");
     }
     // "hwnd:uID" of every toolbar button, in toolbar order (x64 TBBUTTON.dwData -> TRAYDATA { HWND; UINT uID; ... }).
     static List<string> TrayButtons(IntPtr tb)
@@ -1186,6 +1219,18 @@ static partial class FanaticBar
     [STAThread]
     static void Main(string[] args)
     {
+        AppDomain.CurrentDomain.UnhandledException += (s, e) => Log("UnhandledException (terminating=" + e.IsTerminating + "): " + e.ExceptionObject);
+        if (args.Length == 5 && args[0] == "--tray-promote")
+        {
+            SetErrorMode(0x8003 /*FAILCRITICALERRORS | NOGPFAULTERRORBOX | NOOPENFILEERRORBOX*/);
+            // Isolated, windowless COM client. No singleton, tray icons, runtime timers or settings writes.
+            uint.TryParse(args[1], out promotionOwnerPid); int.TryParse(args[2], out expectedSpacers); bigMode = args[3] == "1";
+            int.TryParse(args[4], out lastTrayError);
+            PromoteOwnTrayIconsWorker(null);
+            Environment.ExitCode = Interlocked.Read(ref promotionNotBefore) > 0 ? 2 : trayRetry ? 1 : 0;
+            using (var output = new StreamWriter(Console.OpenStandardOutput())) output.Write(lastTrayError + "," + lastPromotionWrites);
+            return;
+        }
         // per-monitor v2: Windows never bitmap-stretches our icons; the sizes follow the taskbar's DPI (TaskbarDpi)
         if (!SetProcessDpiAwarenessContext((IntPtr)(-4))) SetProcessDPIAware();
         // localisation (A9): load the chosen language (shared file wins, so the sky's switcher changes the bar too) and
@@ -1281,7 +1326,7 @@ static partial class FanaticBar
             timers.Add(new System.Threading.Timer(_ => TrayMaintenance(), null, 0, 2000));
             // black taskbar (Taskbar.cs): checked every 2 s, re-applied only when Explorer has reset it
             timers.Add(StartAutoPower());   // power mode "Автоматичний" (default): overlay follows AC/DC
-            timers.Add(new System.Threading.Timer(_ => { try { CheckIconSize(); } catch (Exception ex) { Log("icon size: " + ex.Message); } }, null, 2000, 2000));
+            timers.Add(new System.Threading.Timer(_ => ui.Post(__ => { try { CheckIconSize(); } catch (Exception ex) { Log("icon size: " + ex.Message); } }, null), null, 2000, 2000));
             if (Setting("taskbarBlack", true)) timers.Add(new System.Threading.Timer(_ => { try { KeepTaskbarBlack(); } catch (Exception ex) { Log("taskbar: " + ex.Message); } }, null, 1000, 2000));
             else ReleaseTaskbar();
             var rects = new EventWaitHandle(false, EventResetMode.AutoReset, "fanatic.Bar.Rects");

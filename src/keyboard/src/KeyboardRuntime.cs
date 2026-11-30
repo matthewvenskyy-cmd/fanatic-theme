@@ -11,8 +11,6 @@ using Microsoft.Win32.SafeHandles;
 
 static partial class KeyboardSwitch
 {
-    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")] static extern bool SpiGet(uint action, uint param, ref int value, uint flags);
-    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)] static extern bool SpiSet(uint action, uint param, IntPtr value, uint flags);
     [DllImport("user32.dll")] static extern int GetKeyboardLayoutList(int count, [Out] IntPtr[] layouts);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int cmd);
@@ -233,36 +231,24 @@ static partial class KeyboardSwitch
     {
         if (!IsWindowVisible(hwnd)) return;
         var cls = new StringBuilder(128); GetClassName(hwnd, cls, cls.Capacity);
-        if (cls.ToString() == "TrayInputIndicatorWClass") { HideInputIndicator(reason); return; }
-        if (cls.ToString() != "CiceroUIWndFrame") return;
         var title = new StringBuilder(256); GetWindowText(hwnd, title, title.Capacity);
-        if (title.ToString() != "TF_FloatingLangBar_WndTitle") return;
+        if (!IsLanguageSurface(cls.ToString(), title.ToString())) return;
         ShowWindow(hwnd, 0 /*SW_HIDE*/);
-        if (!IsWindowVisible(hwnd) && hideLogged.Add(reason)) Log("floating language bar hidden (" + reason + ")");
+        if (!IsWindowVisible(hwnd) && hideLogged.Add(cls + ":" + reason)) Log("language window hidden (" + cls + ", " + reason + ")");
     }
 
-    // The taskbar's own "ENG" input indicator. With the legacy language bar on (SPI_GETSYSTEMLANGUAGEBAR = 1) and hidden
-    // (ShowStatus=3) Explorer should not show it, but after sign-in or an Explorer restart it often does: the shell reads
-    // the state before ctfmon is ready and only re-reads it on SPI_SETSYSTEMLANGUAGEBAR's setting-change broadcast.
-    // Hiding the window by hand would leave its slot empty, so re-apply the setting: Explorer then removes the indicator
-    // and closes the gap itself. If re-applying the same value is ignored, flip it off and on (a moment's flash).
-    const uint SPI_GETSYSTEMLANGUAGEBAR = 0x1050, SPI_SETSYSTEMLANGUAGEBAR = 0x1051, SPIF_UPDATE_AND_SEND = 0x3;
-    static int indicatorAttempts; static DateTime indicatorLastTry = DateTime.MinValue; static IntPtr indicatorWindow;
+    static bool IsLanguageSurface(string cls, string title)
+    {
+        return cls == "TrayInputIndicatorWClass" || (cls == "CiceroUIWndFrame" && title == "TF_FloatingLangBar_WndTitle");
+    }
+    // Visibility only. Never reapply/flip SPI_SETSYSTEMLANGUAGEBAR here: maintenance must not
+    // reinitialize the input service, broadcast settings, or write the user's language settings.
     static void HideInputIndicator(string reason)
     {
         IntPtr tray = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null);
         IntPtr notify = tray == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
         IntPtr indicator = notify == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(notify, IntPtr.Zero, "TrayInputIndicatorWClass", null);
-        if (indicator == IntPtr.Zero || !IsWindowVisible(indicator)) { indicatorAttempts = 0; return; }
-        if (indicator != indicatorWindow) { indicatorWindow = indicator; indicatorAttempts = 0; }   // a new Explorer: fresh tries
-        if ((DateTime.Now - indicatorLastTry).TotalSeconds < 2.5 || indicatorAttempts >= 6) return;   // let Explorer react; give up quietly
-        int legacy = 0; SpiGet(SPI_GETSYSTEMLANGUAGEBAR, 0, ref legacy, 0);
-        if (legacy == 0) return;   // the owner switched to the modern language bar: the indicator is wanted then
-        indicatorLastTry = DateTime.Now; indicatorAttempts++;
-        bool flip = indicatorAttempts % 2 == 0;   // 1st try: re-apply; next: off and on
-        if (flip) SpiSet(SPI_SETSYSTEMLANGUAGEBAR, 0, IntPtr.Zero, SPIF_UPDATE_AND_SEND);
-        bool ok = SpiSet(SPI_SETSYSTEMLANGUAGEBAR, 0, (IntPtr)1, SPIF_UPDATE_AND_SEND);
-        Log("taskbar input indicator shown (" + reason + "): language bar setting " + (flip ? "flipped" : "re-applied") + (ok ? "" : " FAILED " + Marshal.GetLastWin32Error()));
+        if (indicator != IntPtr.Zero) HideLanguageBar(indicator, reason);
     }
 
     // Diagnostics run before the singleton, hooks, shared events, tray and settings loader.

@@ -62,6 +62,21 @@ static class KeyboardLogicTests
         // Opening the same name twice proves ERROR_ALREADY_EXISTS keeps the returned handle;
         // one successful wait followed by a timeout proves auto-reset semantics.
         Assembly assembly = Assembly.LoadFrom(System.IO.Path.GetFullPath(args[0]));
+        Type runtime = assembly.GetType("KeyboardSwitch");
+        MethodInfo surface = runtime.GetMethod("IsLanguageSurface", BindingFlags.NonPublic | BindingFlags.Static);
+        foreach (string cls in new[] { "TrayInputIndicatorWClass", "CiceroUIWndFrame", "ControlCenterButton", "TrayButton", "Shell_TrayWnd", "Chrome_WidgetWin_1" })
+        {
+            Equal(cls == "TrayInputIndicatorWClass" || cls == "CiceroUIWndFrame" ? 1 : 0,
+                (bool)surface.Invoke(null, new object[] { cls, "TF_FloatingLangBar_WndTitle" }) ? 1 : 0, "language visibility whitelist");
+            Equal(cls == "TrayInputIndicatorWClass" ? 1 : 0,
+                (bool)surface.Invoke(null, new object[] { cls, "another window" }) ? 1 : 0, "floating window title whitelist");
+        }
+        foreach (MethodInfo method in runtime.GetMethods(BindingFlags.NonPublic | BindingFlags.Static))
+        {
+            var native = (DllImportAttribute)Attribute.GetCustomAttribute(method, typeof(DllImportAttribute));
+            Equal(0, native != null && native.EntryPoint.StartsWith("SystemParametersInfo", StringComparison.Ordinal) ? 1 : 0,
+                "runtime must not reapply system input settings");
+        }
         MethodInfo factory = assembly.GetType("KeyboardSwitch").GetMethod("SharedEvent", BindingFlags.NonPublic | BindingFlags.Static);
         string name = @"Local\fanatic.KeyboardSwitch.Tests." + Guid.NewGuid().ToString("N");
         using (var first = (AutoResetEvent)factory.Invoke(null, new object[] { name }))

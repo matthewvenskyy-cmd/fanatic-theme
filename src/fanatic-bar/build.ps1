@@ -2,7 +2,7 @@
 param([string]$Shot = "", [switch]$NoStart, [string]$Root = 'C:\fanatic')
 . (Join-Path $PSScriptRoot '..\build-common.ps1')
 $out = Join-Path $Root 'fanatic-bar\fanatic-bar.exe'; $tmp = Join-Path $env:TEMP 'fanatic-bar-build.exe'
-$refs = 'System.Windows.Forms.dll', 'System.Drawing.dll', 'System.Management.dll', 'System.Web.Extensions.dll',
+$refs = 'System.Windows.Forms.dll', 'System.Drawing.dll', 'System.Management.dll', 'Accessibility.dll', 'System.Web.Extensions.dll',
         "$Fw\System.Runtime.dll", "$Fw\System.Runtime.WindowsRuntime.dll", "$Fw\System.Runtime.InteropServices.WindowsRuntime.dll", "$Fw\System.Threading.Tasks.dll",
         'C:\Windows\System32\WinMetadata\Windows.Networking.winmd', 'C:\Windows\System32\WinMetadata\Windows.Foundation.winmd' | ForEach-Object { "/r:$_" }
 Compile $tmp (@('/target:winexe') + $refs + (Get-ChildItem (Join-Path $PSScriptRoot 'src\*.cs') | ForEach-Object FullName))

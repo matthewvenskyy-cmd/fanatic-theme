@@ -63,7 +63,7 @@ static partial class FanaticBar
         using(var bar = new BigBar(true))
         {
             bigBatShown=75; bigVol=60;
-            foreach(int height in new[]{48,60,66,90})
+            foreach(int height in new[]{48,60,66,72,90})
             {
                 bar.Size=new Size(1800,height);
                 using(var bmp=new Bitmap(bar.Width,height)) bar.DrawToBitmap(bmp,bar.ClientRectangle);
@@ -83,6 +83,23 @@ static partial class FanaticBar
                     Check(zones[i].Key.Left-zones[i-1].Key.Right>=2,"Zones overlap or gap below 2 px");
                 }
                 var fitted=zones[3].Key; bar.Measure(); Check(zones[3].Key==fitted,"Measurement must preserve click geometry");
+                // Render at the exact minimum: all four protected gaps retain their natural sizes.
+                bar.Width=minimum;
+                using(var bmp=new Bitmap(minimum,height)) bar.DrawToBitmap(bmp,bar.ClientRectangle);
+                int[] protectedIndices={1,2,9,10}; float[] units={6,6,11,11};
+                for(int i=0;i<protectedIndices.Length;i++)
+                {
+                    int index=protectedIndices[i]; float wanted=units[i]*height/66f;
+                    int actual=zones[index].Key.Left-zones[index-1].Key.Right;
+                    Check(Math.Abs(actual-wanted)<=1,"Protected gap changed at minimum width, height="+height);
+                }
+                Check(zones[zones.Count-1].Key.Right<=minimum,"Minimum width must contain all zones");
+                var gap=typeof(BigBar).GetMethod("Gap",BindingFlags.NonPublic|BindingFlags.Instance);
+                foreach(float wanted in new[]{1f,3f*height/66f,6f*height/66f,11f*height/66f})
+                {
+                    float actual=(float)gap.Invoke(bar,new object[]{wanted,0f,false});
+                    Check(Math.Abs(actual-Math.Max(2,0.6f*Math.Max(2,wanted)))<0.001f,"Ordinary gap 60% floor");
+                }
                 Console.WriteLine("compact height={0} need={1} min={2} room={3} spacers={4}",height,natural,minimum,width,count);
             }
         }
@@ -100,17 +117,40 @@ static partial class FanaticBar
             }
             int reduced=previous;
             Check(bar.ApplyBudget(full*48,48,now)==reduced,"Restore must wait");
-            Check(bar.ApplyBudget((full+1)*48,48,now.AddSeconds(7))==reduced,"No early restore");
+            Check(bar.ApplyBudget(full*48,48,now.AddSeconds(7))==reduced,"No early restore");
             bar.ApplyBudget(reduced*48,48,now.AddSeconds(8));
-            Check(bar.ApplyBudget((full+1)*48,48,now.AddSeconds(9))==reduced,"Interrupted headroom resets dwell");
-            Check(bar.ApplyBudget((full+1)*48,48,now.AddSeconds(18))>reduced,"Restore after stable headroom");
-            for(int i=2;i<=6;i++) bar.ApplyBudget((full+1)*48,48,now.AddSeconds(i*18));
+            Check(bar.ApplyBudget(full*48,48,now.AddSeconds(9))==reduced,"Interrupted headroom resets dwell");
+            Check(bar.ApplyBudget(full*48,48,now.AddSeconds(18))>reduced,"Restore after stable headroom with no spare button");
             Check((int)level.GetValue(bar)==0,"Restore all zones when room returns");
+        }
+        using(var bar=new BigBar(true))
+        {
+            bar.Size=new Size(1800,72); DateTime now=new DateTime(2026,11,15);
+            int full=bar.SpacerCount(48);
+            int reduced=bar.ApplyBudget(384,48,now);
+            Check(reduced==8,"Severe shortage caps reserved room to keep tail buttons on screen");
+            int waiting=bar.ApplyBudget(full*48,48,now.AddSeconds(1));
+            Check(waiting<full && bar.ApplyBudget(full*48,48,now.AddSeconds(8.9))<full,"Eight-second dwell");
+            Check(bar.ApplyBudget(full*48,48,now.AddSeconds(9))==full,"384 -> full restores all missing width after one dwell, no spare button");
+            bar.ApplyBudget(384,48,now.AddSeconds(10));
+            bar.ResetGeometry(60);
+            foreach(string field in new[]{"dropLevel","stableCount","savedCount"})
+                Check((int)typeof(BigBar).GetField(field,BindingFlags.NonPublic|BindingFlags.Instance).GetValue(bar)==0,"Geometry reset: "+field);
+            Check((int)typeof(BigBar).GetField("lastBudget",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(bar)==-1,"Geometry budget reset");
+            Check((DateTime)typeof(BigBar).GetField("restoreSince",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(bar)==DateTime.MinValue,"Geometry restore dwell reset");
+            Check(!bar.Visible,"Geometry transition hides the bar");
         }
         Check(FitSpacerCount(800,760,48)==16 && FitSpacerCount(800,780,48)==17,"Floor rule and minimum-gap fallback");
         Check(BarWidthBudget(816,1920,1970,834,834)==766,"Right buttons extending past the taskbar reduce the budget");
         Check(BarWidthBudget(720,1920,1874,834,834)==766,"Shrinking the tray must not create false restore headroom");
         Check(BarWidthBudget(720,1920,1874,834,650)==950,"Released task-button room must restore the budget");
+        int bandFloor = 0;
+        Check(SafeBarWidthBudget(960,1920,1968,832,650,832,ref bandFloor)==912 && bandFloor==832,"Overflow must use actual tail room and learn Explorer's minimum task-band allocation");
+        Check(SafeBarWidthBudget(864,1920,1872,832,650,832,ref bandFloor)==912,"Do not repeatedly restore into an observed fixed task-band minimum");
+        var band=new Rectangle(70,1140,762,60); var taskList=new Rectangle(72,1140,760,60);
+        int needed=TaskButtonsNeededRight(band,taskList,new List<Rectangle>{new Rectangle(72,1140,64,60),new Rectangle(136,1140,64,60)});
+        Check(needed==202 && BarWidthBudget(384,1920,1968,832,needed)==966,"Elastic task-band allocation must not consume restore headroom");
+        Check(IsTaskButtonRole(0x2b) && IsTaskButtonRole(0x39) && IsTaskButtonRole(0x38) && IsTaskButtonRole(0x0c) && !IsTaskButtonRole(0x16),"Grouped app buttons must count toward task-band need");
         bool missing; int buttonWidth;
         var trayRow=new Rectangle(0,1140,1920,60);
         var partial=new List<Rectangle> { new Rectangle(1000,1146,48,48), Rectangle.Empty, new Rectangle(1048,1146,48,48), new Rectangle(0,900,48,48) };
@@ -123,10 +163,15 @@ static partial class FanaticBar
         room=SpacerRoom(partial,trayRow,out buttonWidth,out missing);
         Check(!missing && room.Width==96,"Complete spacer room regardless of enumeration order");
         string state=Path.Combine(dir,"test-bar-state.json");
-        Check(SaveSpacerCount(17,state) && ReadSpacerCount(state)==17,"Last good spacer count create/read");
-        Check(SaveSpacerCount(14,state) && ReadSpacerCount(state)==14 && !File.Exists(state+".tmp"),"Atomic spacer count replace/read");
-        File.WriteAllText(state,"{\"spacers\":31}"); Check(ReadSpacerCount(state)==0,"Reject invalid saved spacer count");
-        File.WriteAllText(state,"broken"); Check(ReadSpacerCount(state)==0,"Ignore corrupt state");
+        Check(SaveSpacerCount(17,"144x1920",0,state) && ReadSpacerCount("144x1920",state)==17,"Geometry count create/read");
+        Check(SaveSpacerCount(18,"144x1920",0,state) && ReadSpacerCount("144x1920",state)==18 && !File.Exists(state+".tmp"),"Atomic geometry count replace/read");
+        Check(SaveSpacerCount(16,"96x1920",0,state) && ReadSpacerCount("144x1920",state)==18 && ReadSpacerCount("96x1920",state)==16,"Preserve both geometries");
+        string normalState=File.ReadAllText(state);
+        Check(!SaveSpacerCount(14,"144x1920",1,state) && File.ReadAllText(state)==normalState,"Reduced count must never be saved");
+        File.WriteAllText(state,"{\"spacers\":15}"); Check(ReadSpacerCount("144x1920",state)==0,"Valid legacy count is no state");
+        Check(SaveSpacerCount(18,"144x1920",0,state) && !File.ReadAllText(state).Contains("spacers"),"Legacy key removed when migrating");
+        File.WriteAllText(state,"{\"144x1920\":31}"); Check(ReadSpacerCount("144x1920",state)==0,"Reject invalid saved spacer count");
+        File.WriteAllText(state,"broken"); Check(ReadSpacerCount("144x1920",state)==0,"Ignore corrupt state");
         bigMode=true;
         var hidden=NewSlot(Strings.T("slot.cpu"),DrawSys(24,false,0),(o,e)=>{});
         try { Check(!hidden.Ni.Visible,"Big-mode slots must be born hidden"); }
@@ -151,6 +196,24 @@ static partial class FanaticBar
         Check(ev!=IntPtr.Zero && other!=IntPtr.Zero,"Shared event ACL/open");
         try { Check(SetEvent(other) && WaitForSingleObject(ev,0)==0 && WaitForSingleObject(ev,0)==258,"Event set/wait/auto-reset"); }
         finally { CloseHandle(other); CloseHandle(ev); }
-        Console.WriteLine("PASS: compact click zones/min gaps at 48/60/66/90px, width budget/restore hysteresis, GPU levels, shared auto-reset event ACL");
+        Check(IsGeometryMessage(0x007e) && IsGeometryMessage(0x02e0) && IsGeometryMessage(0x001a),"All display/scale/settings signals");
+        var worker=typeof(FanaticBar).GetMethod("PromoteOwnTrayIconsWorker",BindingFlags.NonPublic|BindingFlags.Static);
+        Check(Attribute.IsDefined(worker,typeof(System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptionsAttribute)) && Attribute.IsDefined(worker,typeof(System.Security.SecurityCriticalAttribute)),"Corrupted-state handling on actual thread entry point");
+        PromotionFailed(new AccessViolationException("simulated; no COM calls"),true);
+        Check(Interlocked.Read(ref promotionNotBefore)>DateTime.UtcNow.AddSeconds(59).Ticks,"Corrupted-state failure backs off 60 seconds");
+        Interlocked.Exchange(ref promotionNotBefore,0); lastTrayError=0;
+        var collector = new TrayCollector();
+        IntPtr exeText = System.Runtime.InteropServices.Marshal.StringToCoTaskMemUni("test.exe"), tipText = System.Runtime.InteropServices.Marshal.StringToCoTaskMemUni("test tip");
+        try
+        {
+            var item = new NOTIFYITEM { exePtr=exeText, tipPtr=tipText, icon=(IntPtr)1234, id=7201, pref=2 };
+            collector.Notify(0,ref item);
+        }
+        finally { System.Runtime.InteropServices.Marshal.FreeCoTaskMem(exeText); System.Runtime.InteropServices.Marshal.FreeCoTaskMem(tipText); }
+        var snapshot = collector.Snapshot();
+        Check(collector.Fault==null && snapshot.Length==1 && snapshot[0].Exe=="test.exe" && snapshot[0].Tip=="test tip", "Callback strings must survive release of borrowed native storage");
+        var another = new NOTIFYITEM { id=7202 }; collector.Notify(0,ref another);
+        Check(snapshot.Length==1 && collector.Snapshot().Length==2, "Iteration snapshot must not grow on COM callbacks");
+        Console.WriteLine("PASS: protected/ordinary gap floors at 48/60/66/72/90px, per-geometry state, 384px transient restore without spare button, geometry reset, promotion backoff, GPU levels, shared event ACL");
     }
 }
